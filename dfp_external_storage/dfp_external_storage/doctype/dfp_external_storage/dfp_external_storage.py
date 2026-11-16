@@ -34,6 +34,16 @@ DFP_EXTERNAL_STORAGE_URL_SEGMENT_FOR_FILE_LOAD = "file"
 DFP_FRAPPE_ROUTER_STRIPPED_SUFFIX = ".html"
 
 
+class DFPStorageUnavailable(frappe.ValidationError):
+	"""The file exists but its storage did not answer (framework#368).
+
+	503 so a client, CDN or crawler retries later instead of recording the file as gone;
+	frappe's ErrorPage resolves the exception's own code, and no public Cache-Control is
+	ever attached to it."""
+
+	http_status_code = 503
+
+
 DFP_EXTERNAL_STORAGE_CONNECTION_FIELDS = [
 	"type", "endpoint", "secure", "bucket_name", "region", "access_key", "secret_key"]
 DFP_EXTERNAL_STORAGE_CRITICAL_FIELDS = [
@@ -1118,10 +1128,16 @@ def file(name:str, file:str):
 				response_values["headers"].append(("Content-Length", doc.dfp_file_size))
 		except frappe.Redirect:
 			raise
-		except:
+		except Exception:
+			# The file EXISTS here (the File row was found and matched above); the storage
+			# failed. Falling through to "not found" made a read timeout look like a deleted
+			# file, and the 404 got cached and indexed (framework#368). Raised before the
+			# Cache-Control and Redis write below, so a failure is never cached.
 			frappe.log_error(f"Error obtaining remote file content: {name}/{file}")
+			raise DFPStorageUnavailable(_("This file is temporarily unavailable. Please try again shortly."))
 
 		if "response" not in response_values or not response_values["response"]:
+			# The storage answered with nothing: no content, not an outage.
 			raise frappe.PageDoesNotExistError()
 
 		if doc.dfp_mime_type_guess_by_file_name:
